@@ -392,6 +392,17 @@ reference-image inputs are normalized to the provider's `images` array.
 3. Click **Create Key**, copy it
 4. Add to `.env`: `FAL_KEY=your-key-here`
 
+#### Resuming a paid clip
+
+`seedance_video`, `kling_video`, `veo_video` (fal backend), `gemini_omni_fal` and
+`minimax_fal_video` submit once and never repeat a submission. They retry status,
+result and download requests a few times. If the clip still cannot be fetched, the
+result carries `data.resume_job`. Call the same tool with
+`{"resume_job": <that object>}` to fetch the clip without paying again; `output_path`
+may be changed. If other inputs are passed too, they must match the paid job. Resume
+soon: fal results expire. Set `job_path` to also save the job to a file, which survives a killed
+process. `poll_timeout` limits the wait for a job (default 1800 seconds, Veo 600).
+
 #### Pricing
 
 No subscription — pure pay-as-you-go, no minimum spend.

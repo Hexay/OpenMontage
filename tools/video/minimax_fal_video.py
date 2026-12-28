@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import os
-import time
-from pathlib import Path
 from typing import Any
 
 from tools.base_tool import (
@@ -12,6 +10,7 @@ from tools.base_tool import (
     Determinism,
     ExecutionMode,
     ResourceProfile,
+    ResumeSupport,
     RetryPolicy,
     ToolResult,
     ToolRuntime,
@@ -19,6 +18,7 @@ from tools.base_tool import (
     ToolStatus,
     ToolTier,
 )
+from tools import fal_queue
 
 
 class MiniMaxFalVideo(BaseTool):
@@ -75,8 +75,18 @@ class MiniMaxFalVideo(BaseTool):
             "reference_video_urls": {"type": "array", "items": {"type": "string"}},
             "reference_audio_urls": {"type": "array", "items": {"type": "string"}},
             "output_path": {"type": "string"},
+            **fal_queue.resume_properties(),
         },
     }
+    resume_support = ResumeSupport.FROM_CHECKPOINT
+    fal_label = "fal.ai MiniMax H3"
+    fal_default_output = "minimax_h3_fal_output.mp4"
+    fal_job_fields = (
+        "prompt",
+        "operation",
+        "duration",
+        "aspect_ratio",
+    )
     resource_profile = ResourceProfile(
         cpu_cores=1, ram_mb=512, vram_mb=0, disk_mb=500, network_required=True
     )
@@ -106,8 +116,8 @@ class MiniMaxFalVideo(BaseTool):
             return ToolResult(
                 success=False, error="FAL_KEY not set. " + self.install_instructions
             )
-        import requests
-        from tools.video._shared import probe_output
+        if inputs.get("resume_job") is not None:
+            return fal_queue.resume(self, inputs, api_key)
 
         operation = inputs.get("operation", "text_to_video")
         payload: dict[str, Any] = {
@@ -142,60 +152,14 @@ class MiniMaxFalVideo(BaseTool):
                     error="reference_to_video requires a reference image or video",
                 )
         endpoint = f"fal-ai/minimax/hailuo-03/{operation.replace('_', '-')}"
-        headers = {
-            "Authorization": f"Key {api_key}",
-            "Content-Type": "application/json",
+        return fal_queue.submit(self, inputs, api_key, endpoint, payload)
+
+    def fal_result_data(
+        self, endpoint: str, inputs: dict[str, Any], result: dict[str, Any]
+    ) -> dict[str, Any]:
+        return {
+            "provider": "minimax",
+            "gateway": "fal.ai",
+            "model": endpoint,
+            "operation": inputs.get("operation", "text_to_video"),
         }
-        started = time.time()
-        try:
-            submit = requests.post(
-                f"https://queue.fal.run/{endpoint}",
-                headers=headers,
-                json=payload,
-                timeout=30,
-            )
-            submit.raise_for_status()
-            queued = submit.json()
-            while True:
-                time.sleep(5)
-                status_response = requests.get(
-                    queued["status_url"], headers=headers, timeout=15
-                )
-                status_response.raise_for_status()
-                status = status_response.json().get("status")
-                if status == "COMPLETED":
-                    break
-                if status in {"FAILED", "CANCELLED"}:
-                    return ToolResult(
-                        success=False,
-                        error=f"fal.ai MiniMax H3 generation {status.lower()}",
-                    )
-            result_response = requests.get(
-                queued["response_url"], headers=headers, timeout=30
-            )
-            result_response.raise_for_status()
-            video_url = result_response.json()["video"]["url"]
-            download = requests.get(video_url, timeout=180)
-            download.raise_for_status()
-            output_path = Path(inputs.get("output_path", "minimax_h3_fal_output.mp4"))
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            output_path.write_bytes(download.content)
-        except Exception as exc:
-            return ToolResult(
-                success=False, error=f"fal.ai MiniMax H3 generation failed: {exc}"
-            )
-        return ToolResult(
-            success=True,
-            data={
-                "provider": "minimax",
-                "gateway": "fal.ai",
-                "model": endpoint,
-                "operation": operation,
-                "output": str(output_path),
-                **probe_output(output_path),
-            },
-            artifacts=[str(output_path)],
-            cost_usd=self.estimate_cost(inputs),
-            duration_seconds=round(time.time() - started, 2),
-            model=endpoint,
-        )

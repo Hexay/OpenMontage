@@ -7,8 +7,6 @@ and lip-sync from quoted dialogue in prompts.
 from __future__ import annotations
 
 import os
-import time
-from pathlib import Path
 from typing import Any
 
 from tools.base_tool import (
@@ -16,6 +14,7 @@ from tools.base_tool import (
     Determinism,
     ExecutionMode,
     ResourceProfile,
+    ResumeSupport,
     RetryPolicy,
     ToolResult,
     ToolRuntime,
@@ -23,6 +22,7 @@ from tools.base_tool import (
     ToolStatus,
     ToolTier,
 )
+from tools import fal_queue
 
 
 class SeedanceVideo(BaseTool):
@@ -181,8 +181,22 @@ class SeedanceVideo(BaseTool):
                 "description": "Optional seed for reproducibility",
             },
             "output_path": {"type": "string"},
+            **fal_queue.resume_properties(),
         },
     }
+    resume_support = ResumeSupport.FROM_CHECKPOINT
+    fal_label = "Seedance video"
+    fal_default_output = "seedance_output.mp4"
+    fal_job_fields = (
+        "prompt",
+        "operation",
+        "model_variant",
+        "model_version",
+        "duration",
+        "aspect_ratio",
+        "resolution",
+        "generate_audio",
+    )
 
     resource_profile = ResourceProfile(
         cpu_cores=1, ram_mb=512, vram_mb=0, disk_mb=500, network_required=True
@@ -242,9 +256,9 @@ class SeedanceVideo(BaseTool):
                 error="FAL_KEY not set. " + self.install_instructions,
             )
 
-        import requests
+        if inputs.get("resume_job") is not None:
+            return fal_queue.resume(self, inputs, api_key)
 
-        start = time.time()
         operation = inputs.get("operation", "text_to_video")
         model_version = inputs.get("model_version", "2.0")
         variant = inputs.get("model_variant", "standard")
@@ -323,77 +337,21 @@ class SeedanceVideo(BaseTool):
             if ref_audio_urls:
                 payload["audio_urls"] = ref_audio_urls
 
-        headers = {
-            "Authorization": f"Key {api_key}",
-            "Content-Type": "application/json",
+        return fal_queue.submit(self, inputs, api_key, model_path, payload)
+
+    def fal_result_data(
+        self, endpoint: str, inputs: dict[str, Any], result: dict[str, Any]
+    ) -> dict[str, Any]:
+        return {
+            "provider": "seedance",
+            "model": endpoint,
+            "prompt": inputs["prompt"],
+            "operation": inputs.get("operation", "text_to_video"),
+            "variant": inputs.get("model_variant", "standard"),
+            "model_version": inputs.get("model_version", "2.0"),
+            "aspect_ratio": inputs.get("aspect_ratio", "16:9"),
+            "resolution": inputs.get("resolution", "720p"),
+            "generate_audio": inputs.get("generate_audio", True),
+            "seed": result.get("seed"),
+            "format": "mp4",
         }
-
-        try:
-            submit_resp = requests.post(
-                f"https://queue.fal.run/{model_path}",
-                headers=headers,
-                json=payload,
-                timeout=30,
-            )
-            submit_resp.raise_for_status()
-            queue_data = submit_resp.json()
-            status_url = queue_data["status_url"]
-            response_url = queue_data["response_url"]
-
-            while True:
-                time.sleep(5)
-                status_resp = requests.get(status_url, headers=headers, timeout=15)
-                status_resp.raise_for_status()
-                status = status_resp.json().get("status", "UNKNOWN")
-                if status == "COMPLETED":
-                    break
-                if status in ("FAILED", "CANCELLED"):
-                    return ToolResult(
-                        success=False,
-                        error=f"Seedance {model_version} video generation {status.lower()}",
-                    )
-
-            result_resp = requests.get(response_url, headers=headers, timeout=30)
-            result_resp.raise_for_status()
-            data = result_resp.json()
-
-            video_url = data["video"]["url"]
-            video_response = requests.get(video_url, timeout=120)
-            video_response.raise_for_status()
-
-            output_path = Path(inputs.get("output_path", "seedance_output.mp4"))
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            output_path.write_bytes(video_response.content)
-
-        except Exception as e:
-            return ToolResult(
-                success=False,
-                error=f"Seedance {model_version} video generation failed: {e}",
-            )
-
-        from tools.video._shared import probe_output
-
-        probed = probe_output(output_path)
-        return ToolResult(
-            success=True,
-            data={
-                "provider": "seedance",
-                "model": model_path,
-                "prompt": inputs["prompt"],
-                "operation": operation,
-                "variant": variant,
-                "model_version": model_version,
-                "aspect_ratio": inputs.get("aspect_ratio", "16:9"),
-                "resolution": inputs.get("resolution", "720p"),
-                "generate_audio": inputs.get("generate_audio", True),
-                "seed": data.get("seed"),
-                "output": str(output_path),
-                "output_path": str(output_path),
-                "format": "mp4",
-                **probed,
-            },
-            artifacts=[str(output_path)],
-            cost_usd=self.estimate_cost(inputs),
-            duration_seconds=round(time.time() - start, 2),
-            model=model_path,
-        )

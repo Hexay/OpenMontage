@@ -6,8 +6,6 @@ Best for cinematic B-roll with high visual fidelity and fluid motion.
 from __future__ import annotations
 
 import os
-import time
-from pathlib import Path
 from typing import Any
 
 from tools.base_tool import (
@@ -15,6 +13,7 @@ from tools.base_tool import (
     Determinism,
     ExecutionMode,
     ResourceProfile,
+    ResumeSupport,
     RetryPolicy,
     ToolResult,
     ToolRuntime,
@@ -22,6 +21,7 @@ from tools.base_tool import (
     ToolStatus,
     ToolTier,
 )
+from tools import fal_queue
 
 
 class KlingVideo(BaseTool):
@@ -85,8 +85,19 @@ class KlingVideo(BaseTool):
             },
             "image_url": {"type": "string", "description": "Reference image URL for image_to_video"},
             "output_path": {"type": "string"},
+            **fal_queue.resume_properties(),
         },
     }
+    resume_support = ResumeSupport.FROM_CHECKPOINT
+    fal_label = "Kling video"
+    fal_default_output = "kling_output.mp4"
+    fal_job_fields = (
+        "prompt",
+        "operation",
+        "model_variant",
+        "duration",
+        "aspect_ratio",
+    )
 
     resource_profile = ResourceProfile(
         cpu_cores=1, ram_mb=512, vram_mb=0, disk_mb=500, network_required=True
@@ -124,9 +135,9 @@ class KlingVideo(BaseTool):
                 error="FAL_KEY not set. " + self.install_instructions,
             )
 
-        import requests
+        if inputs.get("resume_job") is not None:
+            return fal_queue.resume(self, inputs, api_key)
 
-        start = time.time()
         operation = inputs.get("operation", "text_to_video")
         variant = inputs.get("model_variant", "v3/standard")
         # fal.ai uses hyphens in endpoint paths (text-to-video, not text_to_video)
@@ -141,72 +152,16 @@ class KlingVideo(BaseTool):
         if operation == "image_to_video" and inputs.get("image_url"):
             payload["image_url"] = inputs["image_url"]
 
-        headers = {
-            "Authorization": f"Key {api_key}",
-            "Content-Type": "application/json",
+        return fal_queue.submit(self, inputs, api_key, f"fal-ai/{model_path}", payload)
+
+    def fal_result_data(
+        self, endpoint: str, inputs: dict[str, Any], result: dict[str, Any]
+    ) -> dict[str, Any]:
+        return {
+            "provider": "kling",
+            "model": endpoint,
+            "prompt": inputs["prompt"],
+            "operation": inputs.get("operation", "text_to_video"),
+            "aspect_ratio": inputs.get("aspect_ratio", "16:9"),
+            "format": "mp4",
         }
-
-        try:
-            # Submit to queue API (async) — sync endpoint times out for video gen
-            submit_resp = requests.post(
-                f"https://queue.fal.run/fal-ai/{model_path}",
-                headers=headers,
-                json=payload,
-                timeout=30,
-            )
-            submit_resp.raise_for_status()
-            queue_data = submit_resp.json()
-            status_url = queue_data["status_url"]
-            response_url = queue_data["response_url"]
-
-            # Poll until complete
-            while True:
-                time.sleep(5)
-                status_resp = requests.get(status_url, headers=headers, timeout=15)
-                status_resp.raise_for_status()
-                status = status_resp.json().get("status", "UNKNOWN")
-                if status == "COMPLETED":
-                    break
-                if status in ("FAILED", "CANCELLED"):
-                    return ToolResult(
-                        success=False,
-                        error=f"Kling video generation {status.lower()}",
-                    )
-
-            # Fetch result
-            result_resp = requests.get(response_url, headers=headers, timeout=30)
-            result_resp.raise_for_status()
-            data = result_resp.json()
-
-            video_url = data["video"]["url"]
-            video_response = requests.get(video_url, timeout=120)
-            video_response.raise_for_status()
-
-            output_path = Path(inputs.get("output_path", "kling_output.mp4"))
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            output_path.write_bytes(video_response.content)
-
-        except Exception as e:
-            return ToolResult(success=False, error=f"Kling video generation failed: {e}")
-
-        from tools.video._shared import probe_output
-
-        probed = probe_output(output_path)
-        return ToolResult(
-            success=True,
-            data={
-                "provider": "kling",
-                "model": f"fal-ai/{model_path}",
-                "prompt": inputs["prompt"],
-                "operation": operation,
-                "aspect_ratio": inputs.get("aspect_ratio", "16:9"),
-                "output": str(output_path),
-                "output_path": str(output_path),
-                "format": "mp4",
-                **probed,
-            },
-            artifacts=[str(output_path)],
-            cost_usd=self.estimate_cost(inputs),
-            duration_seconds=round(time.time() - start, 2),
-            model=f"fal-ai/{model_path}",
-        )

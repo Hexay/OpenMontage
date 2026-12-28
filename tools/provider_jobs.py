@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import time
+import uuid
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -30,11 +31,21 @@ def download(url: str, path: Path) -> str:
         response = requests.get(url, timeout=120)
         response.raise_for_status()
         content = response.content
+        headers = getattr(response, "headers", None) or {}
+        size = str(headers.get("Content-Length", ""))
+        encoded = headers.get("Content-Encoding") or headers.get("Transfer-Encoding")
+        # urllib3 1.x does not report a body that ends early.
+        if size.isdecimal() and not encoded and len(content) < int(size):
+            raise requests.ConnectionError("Media download ended early")
     if not content:
         raise ValueError("Provider returned empty media")
-    temp = path.with_name(path.name + ".part")
-    temp.write_bytes(content)
-    temp.replace(path)
+    # Two calls may fetch the same clip at once, so the temporary name is unique.
+    temp = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.part")
+    try:
+        temp.write_bytes(content)
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
     return str(path)
 
 

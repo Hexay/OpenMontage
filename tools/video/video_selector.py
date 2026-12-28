@@ -81,6 +81,13 @@ class VideoSelector(BaseTool):
                 "description": "Required API host, e.g. fal.ai, atlascloud, replicate.",
             },
             "prompt": {"type": "string"},
+            "resume_job": {
+                "type": "object",
+                "description": (
+                    "data.resume_job from an earlier result. Goes to the tool that returned it; "
+                    "nothing is ranked or submitted."
+                ),
+            },
             "preferred_provider": {
                 "type": "string",
                 "description": "Provider name or 'auto'. Valid values are discovered at runtime from the registry.",
@@ -387,6 +394,10 @@ class VideoSelector(BaseTool):
     def execute(self, inputs: dict[str, object]) -> ToolResult:
         from lib.scoring import rank_providers
 
+        resumed = self._resume(inputs)
+        if resumed is not None:
+            return resumed
+
         inputs = self._with_operation(inputs)
         candidates = self._providers()
 
@@ -461,6 +472,29 @@ class VideoSelector(BaseTool):
             ]
             # Input-aware fallback list (drops image_selector for motion-required briefs).
             result.data.setdefault("fallback_tools", self.fallback_tools_for(inputs))
+        return result
+
+    def _resume(self, inputs: dict[str, object]) -> ToolResult | None:
+        """Hand a resume_job to the tool that submitted it, and never let ranking pay for a new clip."""
+        job = inputs.get("resume_job")
+        if job is None or inputs.get("operation") == "rank":
+            return None
+        # Some tools leave their name out of the job; then preferred_tool has to give it.
+        name = (job.get("tool") or inputs.get("preferred_tool")) if isinstance(job, dict) and job else None
+        tool = next((tool for tool in self._providers() if name and tool.name == name), None)
+        if tool is None or "resume_job" not in tool.input_schema.get("properties", {}):
+            return ToolResult(
+                success=False,
+                error=(
+                    f"resume_job cannot be resumed ({name or 'it does not name its tool'}). Pass "
+                    "data.resume_job back unchanged, with preferred_tool set to the tool that "
+                    "returned it. Nothing was submitted"
+                ),
+            )
+        result = tool.execute(dict(inputs))
+        if result.success:
+            result.data.setdefault("selected_tool", tool.name)
+            result.data["selected_provider"] = tool.provider
         return result
 
     def _select_best_tool(

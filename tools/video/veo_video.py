@@ -21,6 +21,7 @@ from tools.base_tool import (
     Determinism,
     ExecutionMode,
     ResourceProfile,
+    ResumeSupport,
     RetryPolicy,
     ToolResult,
     ToolRuntime,
@@ -28,6 +29,7 @@ from tools.base_tool import (
     ToolStatus,
     ToolTier,
 )
+from tools import fal_queue
 
 
 class VeoVideo(BaseTool):
@@ -152,8 +154,22 @@ class VeoVideo(BaseTool):
             "last_frame_url": {"type": "string"},
             "last_frame_path": {"type": "string"},
             "output_path": {"type": "string"},
+            **fal_queue.resume_properties(GOOGLE_API_TIMEOUT_SECONDS),
         },
     }
+    resume_support = ResumeSupport.FROM_CHECKPOINT
+    fal_label = "Veo video"
+    fal_default_output = "veo_output.mp4"
+    fal_job_fields = (
+        "prompt",
+        "operation",
+        "model_variant",
+        "duration",
+        "aspect_ratio",
+        "resolution",
+        "generate_audio",
+        "backend",
+    )
 
     resource_profile = ResourceProfile(
         cpu_cores=1, ram_mb=512, vram_mb=0, disk_mb=500, network_required=True
@@ -266,6 +282,13 @@ class VeoVideo(BaseTool):
     def execute(self, inputs: dict[str, Any]) -> ToolResult:
         """Execute the video generation tool using the selected backend."""
         backend = inputs.get("backend", "auto")
+        if inputs.get("resume_job") is not None:
+            if backend == "google":
+                return ToolResult(
+                    success=False,
+                    error="resume_job is a fal job; use backend='fal' or omit backend",
+                )
+            backend = "fal"
         if backend == "auto":
             if self._get_google_credentials_status():
                 backend = "google"
@@ -567,9 +590,10 @@ class VeoVideo(BaseTool):
                 error="FAL_KEY / FAL_AI_API_KEY not set. " + self.install_instructions,
             )
 
-        import requests
+        inputs = {**inputs, "backend": "fal"}
+        if inputs.get("resume_job") is not None:
+            return fal_queue.resume(self, inputs, api_key)
 
-        start = time.time()
         operation = inputs.get("operation", "text_to_video")
         variant = inputs.get("model_variant", "veo3.1")
         duration = inputs.get("duration", "8s")
@@ -653,86 +677,17 @@ class VeoVideo(BaseTool):
             payload["first_frame_url"] = first_frame
             payload["last_frame_url"] = last_frame
 
-        headers = {
-            "Authorization": f"Key {api_key}",
-            "Content-Type": "application/json",
+        return fal_queue.submit(self, inputs, api_key, f"fal-ai/{model_path}", payload)
+
+    def fal_result_data(
+        self, endpoint: str, inputs: dict[str, Any], result: dict[str, Any]
+    ) -> dict[str, Any]:
+        return {
+            "provider": "veo",
+            "gateway": "fal",
+            "model": endpoint,
+            "prompt": inputs["prompt"],
+            "operation": inputs.get("operation", "text_to_video"),
+            "aspect_ratio": inputs.get("aspect_ratio", "16:9"),
+            "format": "mp4",
         }
-
-        try:
-            # Submit to queue API (async) — sync endpoint times out for video gen
-            submit_resp = requests.post(
-                f"https://queue.fal.run/fal-ai/{model_path}",
-                headers=headers,
-                json=payload,
-                timeout=30,
-            )
-            submit_resp.raise_for_status()
-            queue_data = submit_resp.json()
-            status_url = queue_data["status_url"]
-            response_url = queue_data["response_url"]
-
-            # Poll until complete with safety timeout
-            poll_interval = 5
-            deadline = time.time() + GOOGLE_API_TIMEOUT_SECONDS
-            while True:
-                if time.time() >= deadline:
-                    return ToolResult(
-                        success=False,
-                        error=f"Veo video generation timed out on FAL.ai after {GOOGLE_API_TIMEOUT_SECONDS} seconds.",
-                    )
-                time.sleep(poll_interval)
-                status_resp = requests.get(status_url, headers=headers, timeout=15)
-                status_resp.raise_for_status()
-                status = status_resp.json().get("status", "UNKNOWN")
-                if status == "COMPLETED":
-                    break
-                if status in ("FAILED", "CANCELLED"):
-                    return ToolResult(
-                        success=False,
-                        error=f"Veo video generation {status.lower()}",
-                    )
-
-            # Fetch result
-            result_resp = requests.get(response_url, headers=headers, timeout=30)
-            if not result_resp.ok:
-                detail = result_resp.text[:1000]
-                return ToolResult(
-                    success=False,
-                    error=f"Veo video generation result fetch failed ({result_resp.status_code}): {detail}",
-                )
-            data = result_resp.json()
-
-            video_url = data["video"]["url"]
-            video_response = requests.get(video_url, timeout=120)
-            video_response.raise_for_status()
-
-            output_path = Path(inputs.get("output_path", "veo_output.mp4"))
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            output_path.write_bytes(video_response.content)
-
-        except Exception as e:
-            return ToolResult(success=False, error=f"Veo video generation failed: {e}")
-
-        from tools.video._shared import probe_output
-
-        probed = probe_output(output_path)
-
-        return ToolResult(
-            success=True,
-            data={
-                "provider": "veo",
-                "gateway": "fal",
-                "model": f"fal-ai/{model_path}",
-                "prompt": inputs["prompt"],
-                "operation": operation,
-                "aspect_ratio": inputs.get("aspect_ratio", "16:9"),
-                "output": str(output_path),
-                "output_path": str(output_path),
-                "format": "mp4",
-                **probed,
-            },
-            artifacts=[str(output_path)],
-            cost_usd=self.estimate_cost(inputs),
-            duration_seconds=round(time.time() - start, 2),
-            model=f"fal-ai/{model_path}",
-        )
